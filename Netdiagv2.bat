@@ -1,16 +1,49 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
+:: ---- Args
+set "NO_NET=0"
+set "NO_PAUSE=0"
+for %%A in (%*) do (
+  if /I "%%~A"=="--no-network" set "NO_NET=1"
+  if /I "%%~A"=="--no-pause" set "NO_PAUSE=1"
+)
+
+set "HAS_WMIC=0"
+where wmic >nul 2>&1 && set "HAS_WMIC=1"
+
 :: ── Timestamp (safe for folder/file names)
-for /f %%i in ('powershell -NoP -C "(Get-Date).ToString(\"yyyyMMdd_HHmmss\")"') do set TS=%%i
+set "TS="
+if "%HAS_WMIC%"=="1" (
+  for /f "tokens=2 delims==" %%i in ('wmic os get LocalDateTime /value 2^>nul ^| find "="') do set "LDT=%%i"
+  if defined LDT set "TS=%LDT:~0,8%_%LDT:~8,6%"
+)
+if not defined TS (
+  set "TS=%DATE%_%TIME%"
+  set "TS=%TS:/=-%"
+  set "TS=%TS::=-%"
+  set "TS=%TS: =0%"
+)
 
 :: ── Output folder on Desktop
 set "OUTDIR=%USERPROFILE%\Desktop\NetDiag_%COMPUTERNAME%_%TS%"
 mkdir "%OUTDIR%" >nul 2>&1
+if not exist "%OUTDIR%" (
+  set "OUTDIR=%TEMP%\NetDiag_%COMPUTERNAME%_%TS%"
+  mkdir "%OUTDIR%" >nul 2>&1
+)
+if not exist "%OUTDIR%" (
+  echo Failed to create output directory.
+  endlocal
+  exit /b 1
+)
 
 :: ── Admin check
-net session >nul 2>&1
-if %errorlevel%==0 (set "ISADMIN=Yes") else (set "ISADMIN=No")
+set "ISADMIN=No"
+whoami /groups 2>nul | find "S-1-5-32-544" >nul && set "ISADMIN=Yes"
+if "%ISADMIN%"=="No" (
+  net session >nul 2>&1 && set "ISADMIN=Yes"
+)
 
 :: ── Master report
 set "REPORT=%OUTDIR%\_MASTER_REPORT.txt"
@@ -32,16 +65,29 @@ set "BASIC=%OUTDIR%\basic_info.txt"
   echo User: %USERDOMAIN%\%USERNAME%
   echo Admin: %ISADMIN%
   echo Architecture: %PROCESSOR_ARCHITECTURE%
-  echo Hostname / DNS suffix:
+  echo Hostname:
   hostname
-  for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"DNS Suffix Search List" /c:"Primary Dns Suffix"') do @echo    %%a
+  echo DNS suffix(es):
+  if "%HAS_WMIC%"=="1" (
+    wmic nicconfig where IPEnabled=TRUE get DNSDomain /value
+  ) else (
+    for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"DNS Suffix Search List" /c:"Primary Dns Suffix"') do @echo    %%a
+  )
   echo.
   echo === OS Info ===
   ver
-  systeminfo | findstr /B /C:"OS Name" /C:"OS Version" /C:"System Type" /C:"Original Install Date" /C:"System Boot Time" /C:"Time Zone"
+  if "%HAS_WMIC%"=="1" (
+    wmic os get Caption,Version,OSArchitecture,InstallDate,LastBootUpTime,LocalDateTime /value
+  ) else (
+    systeminfo
+  )
   echo.
   echo === Uptime (approx) ===
-  for /f "tokens=1,* delims=:" %%a in ('net statistics workstation ^| find "Statistics since"') do @echo %%a:%%b
+  if "%HAS_WMIC%"=="1" (
+    wmic os get LastBootUpTime /value
+  ) else (
+    for /f "tokens=1,* delims=:" %%a in ('net statistics workstation ^| find "Statistics since"') do @echo %%a:%%b
+  )
 ) > "%BASIC%" 2>&1
 echo - basic_info.txt >> "%REPORT%"
 
@@ -62,16 +108,20 @@ ipconfig /displaydns > "%OUTDIR%\dns_cache.txt" 2>nul
 echo - dns_cache.txt >> "%REPORT%"
 
 :: ── Name resolution tests
-(
-  echo === nslookup ===
-  nslookup localhost
-  nslookup google.com
-  nslookup microsoft.com
-  echo.
-  echo === ping ===
-  ping -n 4 8.8.8.8
-  ping -n 4 google.com
-) > "%OUTDIR%\name_resolution_tests.txt" 2>&1
+if "%NO_NET%"=="1" (
+  echo Skipped due to --no-network. > "%OUTDIR%\name_resolution_tests.txt"
+) else (
+  (
+    echo === nslookup ===
+    nslookup localhost
+    nslookup google.com
+    nslookup microsoft.com
+    echo.
+    echo === ping ===
+    ping -n 4 8.8.8.8
+    ping -n 4 google.com
+  ) > "%OUTDIR%\name_resolution_tests.txt" 2>&1
+)
 echo - name_resolution_tests.txt >> "%REPORT%"
 
 :: ── Active connections
@@ -94,33 +144,39 @@ echo - drivers.txt >> "%REPORT%"
 netsh advfirewall show allprofiles > "%OUTDIR%\firewall_profiles.txt" 2>&1
 echo - firewall_profiles.txt >> "%REPORT%"
 
-:: ── Network adapters (PowerShell; fallback to WMIC)
+:: ── Network adapters (WMIC preferred)
 set "ADAPTERS=%OUTDIR%\adapters.txt"
 (
-  powershell -NoP -C "Get-NetAdapter | Sort-Object Status,Name | Format-Table -Auto" 2>nul
-  powershell -NoP -C "Get-NetIPConfiguration | Format-List" 2>nul
-) > "%ADAPTERS%"
-if %errorlevel% neq 0 (
-  (
-    echo === Get-Net* not available; WMIC fallback ===
-    wmic nic get Name,NetEnabled,MACAddress
+  if "%HAS_WMIC%"=="1" (
+    wmic nic get Name,NetEnabled,MACAddress,Speed /format:table
     echo.
     wmic nicconfig where IPEnabled^=TRUE get Description,IPAddress,IPSubnet,DefaultIPGateway,DNSDomain,DNSServerSearchOrder /format:list
-  ) >> "%ADAPTERS%" 2>&1
-)
+  ) else (
+    echo WMIC not available; adapter details limited.
+    ipconfig /all
+  )
+) > "%ADAPTERS%" 2>&1
 echo - adapters.txt >> "%REPORT%"
 
 :: ── Wi-Fi details
 (
   netsh wlan show interfaces
   netsh wlan show profiles
-  netsh wlan show networks mode=bssid
+  if "%NO_NET%"=="1" (
+    echo.
+    echo Skipped netsh wlan show networks due to --no-network.
+  ) else (
+    netsh wlan show networks mode=bssid
+  )
 ) > "%OUTDIR%\wifi_info.txt" 2>&1
 echo - wifi_info.txt >> "%REPORT%"
 
 :: ── Hotfixes
-powershell -NoP -C "Get-HotFix | Sort-Object InstalledOn | Format-Table -Auto" > "%OUTDIR%\hotfixes.txt" 2>nul
-if %errorlevel% neq 0 wmic qfe list full >> "%OUTDIR%\hotfixes.txt" 2>&1
+if "%HAS_WMIC%"=="1" (
+  wmic qfe list full > "%OUTDIR%\hotfixes.txt" 2>&1
+) else (
+  echo WMIC not available; hotfix list not collected. > "%OUTDIR%\hotfixes.txt"
+)
 echo - hotfixes.txt >> "%REPORT%"
 
 :: ── Shares / sessions
@@ -130,27 +186,57 @@ net session > "%OUTDIR%\sessions.txt" 2>&1
 echo - sessions.txt (admin only) >> "%REPORT%"
 
 :: ── Public IP (best effort)
-powershell -NoP -C "try { (Invoke-RestMethod -Uri 'https://api.ipify.org') } catch { 'Unavailable' }" > "%OUTDIR%\public_ip.txt" 2>&1
+if "%NO_NET%"=="1" (
+  echo Skipped due to --no-network. > "%OUTDIR%\public_ip.txt"
+) else (
+  set "PUBLIC_IP="
+  for /f "tokens=2 delims=: " %%a in ('nslookup myip.opendns.com resolver1.opendns.com 2^>nul ^| findstr /R /C:"^Address:"') do set "PUBLIC_IP=%%a"
+  if defined PUBLIC_IP (
+    echo !PUBLIC_IP! > "%OUTDIR%\public_ip.txt"
+  ) else (
+    echo Unavailable > "%OUTDIR%\public_ip.txt"
+  )
+)
 echo - public_ip.txt >> "%REPORT%"
 
 :: ── Default gateway reachability
-(
-  echo === Default Gateway Ping ===
-  for /f "tokens=2 delims=:" %%g in ('ipconfig ^| findstr /R /C:"Default Gateway.*[0-9]"') do (
-    for /f "tokens=1" %%h in ("%%g") do (
-      echo Pinging %%h ...
-      ping -n 4 %%h
-      echo.
+if "%NO_NET%"=="1" (
+  echo Skipped due to --no-network. > "%OUTDIR%\default_gateway_ping.txt"
+) else (
+  (
+    echo === Default Gateway Ping (IPv4) ===
+    for /f "tokens=1,2,3" %%a in ('route print -4 ^| findstr /R "^[ ]*0\.0\.0\.0[ ]*0\.0\.0\.0"') do (
+      set "GW4=%%c"
+      if not "!GW4!"=="0.0.0.0" (
+        echo Pinging !GW4! ...
+        ping -n 4 !GW4!
+        echo.
+      )
     )
-  )
-) > "%OUTDIR%\default_gateway_ping.txt" 2>&1
+    echo === Default Gateway Ping (IPv6) ===
+    for /f "tokens=1,2,3,4" %%a in ('route print -6 ^| findstr /R "^[ ]*[0-9][0-9]*[ ]*[0-9][0-9]*[ ]*::/0"') do (
+      set "GW6=%%d"
+      if /I not "!GW6!"=="On-link" (
+        echo Pinging !GW6! ...
+        ping -n 4 -6 !GW6!
+        echo.
+      ) else (
+        echo Default IPv6 route is On-link.
+      )
+    )
+  ) > "%OUTDIR%\default_gateway_ping.txt" 2>&1
+)
 echo - default_gateway_ping.txt >> "%REPORT%"
 
 :: ── Domain / AD info (if domain joined)
 (
   whoami /upn
   whoami /groups
-  nltest /dsgetdc:%USERDOMAIN% 2>nul
+  if "%NO_NET%"=="1" (
+    echo Skipped nltest due to --no-network.
+  ) else (
+    nltest /dsgetdc:%USERDOMAIN% 2>nul
+  )
 ) > "%OUTDIR%\domain_info.txt" 2>&1
 echo - domain_info.txt >> "%REPORT%"
 
@@ -158,14 +244,14 @@ echo - domain_info.txt >> "%REPORT%"
 echo. >> "%REPORT%"
 echo Files saved to: %OUTDIR% >> "%REPORT%"
 
-:: ── Auto ZIP (prefer tar; fallback to PowerShell Compress-Archive)
+:: ── Auto ZIP (prefer tar; otherwise leave folder)
 set "ZIPFILE=%OUTDIR%.zip"
 echo Creating ZIP archive...
+set "HAS_TAR=0"
 where tar >nul 2>&1
-if %errorlevel%==0 (
+if %errorlevel%==0 set "HAS_TAR=1"
+if "%HAS_TAR%"=="1" (
   tar -a -c -f "%ZIPFILE%" -C "%OUTDIR%" . >nul 2>&1
-) else (
-  powershell -NoP -C "try { Compress-Archive -Path '%OUTDIR%\*' -DestinationPath '%ZIPFILE%' -Force } catch { exit 1 }"
 )
 
 if exist "%ZIPFILE%" (
@@ -179,11 +265,17 @@ if exist "%ZIPFILE%" (
         echo Warning: could not remove working folder (check permissions).
     )
 ) else (
-    echo ZIP creation failed. Working folder left intact at:
-    echo   %OUTDIR%
-    echo ZIP creation failed. >> "%REPORT%"
+    if "%HAS_TAR%"=="0" (
+        echo tar not available; ZIP skipped. Working folder left intact at:
+        echo   %OUTDIR%
+        echo ZIP skipped (tar not available). >> "%REPORT%"
+    ) else (
+        echo ZIP creation failed. Working folder left intact at:
+        echo   %OUTDIR%
+        echo ZIP creation failed. >> "%REPORT%"
+    )
 )
 
 echo Done.
-pause
+if "%NO_PAUSE%"=="0" pause
 endlocal
